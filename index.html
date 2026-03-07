@@ -12,6 +12,7 @@
         rel="stylesheet">
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
     <link rel="stylesheet" href="style.css">
+    <script src="https://docs.opencv.org/4.8.0/opencv.js" async></script>
 </head>
 
 <body>
@@ -20,27 +21,22 @@
         <aside class="sidebar">
             <div class="brand">
                 <h1>Flash <span class="script-amp">&</span> Glow</h1>
+                <p style="font-size: 11px; color: var(--primary); text-align: center; margin-top: -5px;">Kiosk Autopilot
+                    Mode</p>
             </div>
 
-            <div class="control-group">
-                <label>1. Fotografías</label> <!-- [NEW] Label -->
-                <div class="file-upload-wrapper">
-                    <button class="btn-secondary" onclick="document.getElementById('bgInput').click()">
-                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-                            stroke-width="2">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                            <polyline points="17 8 12 3 7 8" />
-                            <line x1="12" y1="3" x2="12" y2="15" />
-                        </svg>
-                        Cargar fotografías
-                    </button>
-                    <input type="file" id="bgInput" accept="image/*" multiple hidden> <!-- [NEW] multiple -->
-                </div>
-            </div>
+            <!-- Setup Phase -->
+            <div id="setup-panel" class="control-group">
+                <label>1. Configurar Kiosko</label>
+                <button id="btnSelectRaw" class="btn-secondary">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+                    </svg>
+                    Seleccionar Carpeta RAW
+                </button>
+                <div id="raw-status" class="hint" style="text-align: left; margin-top: 4px;">Esperando carpeta...</div>
 
-            <div class="control-group">
-                <label>2. Filtros</label>
-                <div class="file-upload-wrapper">
+                <div class="file-upload-wrapper" style="margin-top: 15px;">
                     <button class="btn-secondary" onclick="document.getElementById('svgInput').click()">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                             stroke-width="2">
@@ -48,94 +44,116 @@
                             <polyline points="17 8 12 3 7 8" />
                             <line x1="12" y1="3" x2="12" y2="15" />
                         </svg>
-                        Cargar filtros
+                        Cargar Filtros (SVGs)
                     </button>
                     <input type="file" id="svgInput" accept=".svg" multiple hidden>
                 </div>
             </div>
 
-            <div class="control-group">
-                <label>Opacidad</label>
+            <!-- Filters Panel Info (Visible after loading SVGs) -->
+            <div id="filters-panel" class="control-group" style="display: none; margin-top: 15px;">
+                <label>2. Filtros Cargados</label>
+                <p class="hint" style="text-align: left; margin-top: 0; margin-bottom: 8px;">Administra los filtros en
+                    el panel derecho.</p>
+            </div>
+
+            <div class="control-group" style="margin-top: 15px;">
+                <label>Opacidad del Filtro</label>
                 <input type="range" id="opacitySlider" min="0" max="1" step="0.01" value="0.9">
             </div>
 
             <div class="spacer"></div>
 
-            <!-- [NEW] Batch Controls -->
-            <div id="batch-controls" class="control-group" style="display:none;">
-                <div class="batch-status">
-                    <span id="batch-counter">Fotografía 1 de 1</span>
+            <!-- Stream Controls (The Tinder Queue UI) -->
+            <div id="stream-controls" class="control-group" style="display:none;">
+                <div class="batch-status" style="margin-bottom: 15px;">
+                    <span id="queue-status" style="color: #fff; font-size: 16px;">Esperando fotos en RAW...</span>
                 </div>
 
-                <div class="nav-buttons">
-                    <button id="prevBtn" class="btn-secondary" disabled>
-                        &larr; Anterior
-                    </button>
-                    <button id="nextBtn" class="btn-secondary">
-                        Siguiente &rarr;
-                    </button>
-                </div>
-
-                <button id="batchFinishBtn" class="btn-primary" style="margin-top: 10px;">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2 2v-4" />
-                        <polyline points="7 10 12 15 17 10" />
-                        <line x1="12" y1="15" x2="12" y2="3" />
+                <!-- HUGE Publish Button -->
+                <button id="btnPublish" class="btn-primary"
+                    style="padding: 20px; font-size: 18px; font-weight: bold; background-color: #10b981; margin-bottom: 10px;">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"
+                        style="margin-right: 8px;">
+                        <polyline points="20 6 9 17 4 12"></polyline>
                     </svg>
-                    Terminar y descargar
+                    Aprobar y Publicar
                 </button>
+
+                <!-- Recalibrate / Fix Button -->
+                <button id="btnRecalibrate" class="btn-secondary"
+                    style="padding: 15px; border-color: #f59e0b; color: #fcd34d;">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M12 20h9"></path>
+                        <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+                    </svg>
+                    Corregir Esquinas (Recalibrar)
+                </button>
+
+                <!-- Manual Rerun / Override -->
+                <button id="btnManualOverride" class="btn-secondary"
+                    style="margin-top: 20px; font-size: 12px; padding: 8px; opacity: 0.7;"
+                    onclick="document.getElementById('manualInput').click()">
+                    Forzar una foto manual
+                </button>
+                <input type="file" id="manualInput" accept="image/*" hidden>
             </div>
 
-            <!-- Single Export (Legacy/Fallback) -->
-            <div id="single-controls" class="control-group">
-                <button id="saveBtn" class="btn-primary">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-                        <polyline points="17 21 17 13 7 13 7 21" />
-                        <polyline points="7 3 7 8 15 8" />
-                    </svg>
-                    Exportar
-                </button>
-                <p class="hint">Descarga PNGs únicos.</p>
-            </div>
         </aside>
 
         <!-- Main Workspace -->
         <main class="workspace">
-            <div id="canvas-container" class="canvas-container">
-                <img id="background-img" src="" alt="" class="background-layer">
+            <div class="main-stage">
+                <div id="canvas-container" class="canvas-container">
+                    <img id="background-img" src="" alt="" class="background-layer"
+                        style="transition: border-color 0.3s ease, box-shadow 0.3s ease; border: 2px solid transparent;">
 
-                <!-- The SVG Container that gets transformed -->
-                <div id="warp-box" class="warp-box">
-                    <div id="svg-content" class="svg-content">
-                        <!-- SVG injected here -->
+                    <!-- The SVG Container that gets transformed -->
+                    <div id="warp-box" class="warp-box">
+                        <div id="svg-content" class="svg-content">
+                            <!-- SVG injected here -->
+                        </div>
                     </div>
+
+                    <!-- Control Handles (Overlay implementation) -->
+                    <!-- Hidden by default in Autopilot, shown during Recalibrate -->
+                    <div id="handle-TL" class="handle" data-corner="TL" style="display: none;"></div>
+                    <div id="handle-TR" class="handle" data-corner="TR" style="display: none;"></div>
+                    <div id="handle-BL" class="handle" data-corner="BL" style="display: none;"></div>
+                    <div id="handle-BR" class="handle" data-corner="BR" style="display: none;"></div>
+
+                    <!-- Guidelines connecting handles -->
+                    <svg class="guidelines" id="guidelines-svg" style="display: none;">
+                        <line id="line-top" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
+                        <line id="line-right" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
+                        <line id="line-bottom" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
+                        <line id="line-left" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
+                    </svg>
                 </div>
 
-                <!-- Control Handles (Overlay implementation) -->
-                <!-- These sit on top of everything, not transformed, but their positions drive the transform -->
-                <div id="handle-TL" class="handle" data-corner="TL"></div>
-                <div id="handle-TR" class="handle" data-corner="TR"></div>
-                <div id="handle-BL" class="handle" data-corner="BL"></div>
-                <div id="handle-BR" class="handle" data-corner="BR"></div>
+                <!-- Magnifier Element -->
+                <div id="magnifier" class="magnifier"></div>
 
-                <!-- Guidelines connecting handles -->
-                <svg class="guidelines" id="guidelines-svg">
-                    <line id="line-top" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
-                    <line id="line-right" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
-                    <line id="line-bottom" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
-                    <line id="line-left" class="guide-line" x1="0" y1="0" x2="0" y2="0" />
-                </svg>
+                <div id="empty-state" class="empty-state">
+                    <h2>1. Selecciona la carpeta RAW<br>2. Sube tus Filtros SVG</h2>
+                </div>
             </div>
 
-            <!-- Magnifier Element -->
-            <div id="magnifier" class="magnifier"></div>
-
-            <div id="empty-state" class="empty-state">
-                <h2>Carga las fotografías</h2>
-            </div>
+            <!-- Previews Sidebar -->
+            <aside id="replicas-sidebar" class="replicas-sidebar" style="display: none;">
+                <div class="replicas-header">
+                    <h3>Filtros</h3>
+                    <p class="hint">Activa/desactiva para aplicarlos.</p>
+                </div>
+                <div id="replicas-container" class="replicas-container">
+                    <!-- generated by JS -->
+                </div>
+            </aside>
         </main>
     </div>
+
+    <!-- Hidden canvas for OpenCV processing -->
+    <canvas id="cv-canvas" style="display: none;"></canvas>
 
     <script src="script.js"></script>
 </body>
