@@ -1,55 +1,71 @@
 /**
- * Web Warper Logic - Multi-Batch Edition
- * Handles multi-file loading (BG & SVG), interactive handles, homography calc, and NxM batch export.
+ * Flash & Glow - Kiosk Autopilot Edition
+ * Uses File System Access API for polling 01_RAW/ 
+ * Uses OpenCV.js for automatic contour detection
  */
 
 // --- State ---
 const state = {
-    bgImage: null,      // Current Image Object
-    bgFiles: [],        // Array of File objects (Backgrounds)
-    currentIndex: 0,    // Current background index
+    // File System
+    rawDirHandle: null,
+    publishedDirHandle: null,
 
-    // Sessions store the corner coordinates for each background
-    sessions: [],
+    // Core Data
+    svgFiles: [],       // Array of {name, content, active}
+    activePreviewIndex: 0, // Which SVG is the main viewer applying
+    processedFiles: new Set(), // Memory of files we've handled
 
-    svgFiles: [],
-    svgContent: null,
-    svgName: 'overlay',
+    // Queue System
+    queue: [],          // Array of File objects waiting
+    currentPhoto: null, // File object currently on screen
+    currentImage: null, // HTML Image element currently on screen
 
-    // Active Corners (Natural Coordinates)
+    // Kiosk Modes
+    mode: 'SETUP',      // SETUP, CALIBRATE, STREAM, RECALIBRATE
+
+    // Geometry
+    referenceCorners: null, // The "Active Reference Criteria"
     corners: [
         { x: 100, y: 100 },
         { x: 400, y: 100 },
         { x: 400, y: 400 },
         { x: 100, y: 400 }
     ],
+    dragIndex: -1,
 
-    dragIndex: -1
+    // Polling
+    pollingInterval: null
 };
 
 // --- DOM Elements ---
 const dom = {
-    bgInput: document.getElementById('bgInput'),
+    // Panels
+    setupPanel: document.getElementById('setup-panel'),
+    filtersPanel: document.getElementById('filters-panel'),
+    streamControls: document.getElementById('stream-controls'),
+    replicasSidebar: document.getElementById('replicas-sidebar'),
+    replicasContainer: document.getElementById('replicas-container'),
+
+    // Setup
+    btnSelectRaw: document.getElementById('btnSelectRaw'),
+    rawStatus: document.getElementById('raw-status'),
     svgInput: document.getElementById('svgInput'),
     opacitySlider: document.getElementById('opacitySlider'),
 
-    // Panels
-    batchControls: document.getElementById('batch-controls'),
-    singleControls: document.getElementById('single-controls'),
+    // Stream UI
+    queueStatus: document.getElementById('queue-status'),
+    btnPublish: document.getElementById('btnPublish'),
+    btnRecalibrate: document.getElementById('btnRecalibrate'),
+    manualInput: document.getElementById('manualInput'),
 
-    // Batch UI
-    batchCounter: document.getElementById('batch-counter'),
-    prevBtn: document.getElementById('prevBtn'),
-    nextBtn: document.getElementById('nextBtn'),
-    batchFinishBtn: document.getElementById('batchFinishBtn'),
-    saveBtn: document.getElementById('saveBtn'),
-
+    // Workspace
     canvasContainer: document.getElementById('canvas-container'),
     bgImgElement: document.getElementById('background-img'),
     warpBox: document.getElementById('warp-box'),
     svgContainer: document.getElementById('svg-content'),
     emptyState: document.getElementById('empty-state'),
     magnifier: document.getElementById('magnifier'),
+    cvCanvas: document.getElementById('cv-canvas'),
 
     handles: [
         document.getElementById('handle-TL'),
@@ -59,6 +75,7 @@ const dom = {
     ],
 
     guideLines: {
+        svg: document.getElementById('guidelines-svg'),
         top: document.getElementById('line-top'),
         right: document.getElementById('line-right'),
         bottom: document.getElementById('line-bottom'),
@@ -70,18 +87,17 @@ const handleMap = { 'handle-TL': 0, 'handle-TR': 1, 'handle-BR': 2, 'handle-BL':
 
 // --- Initialization ---
 function init() {
-    dom.bgInput.addEventListener('change', handleBgUpload);
+    // Setup Listeners
+    dom.btnSelectRaw.addEventListener('click', selectWatchFolder);
     dom.svgInput.addEventListener('change', handleSvgUpload);
-
     dom.opacitySlider.addEventListener('input', (e) => {
         dom.warpBox.style.opacity = e.target.value;
     });
 
-    // Controls
-    dom.prevBtn.addEventListener('click', () => navigateBatch(-1));
-    dom.nextBtn.addEventListener('click', () => navigateBatch(1));
-    dom.batchFinishBtn.addEventListener('click', handleBatchExport);
-    dom.saveBtn.addEventListener('click', handleSingleExport);
+    // Stream Listeners
+    dom.btnPublish.addEventListener('click', handlePublish);
+    dom.btnRecalibrate.addEventListener('click', startRecalibrate);
+    dom.manualInput.addEventListener('change', handleManualOverride);
 
     // Drag Logic
     dom.handles.forEach(h => h.addEventListener('mousedown', startDrag));
@@ -89,154 +105,656 @@ function init() {
     window.addEventListener('mouseup', endDrag);
 
     dom.canvasContainer.style.display = 'none';
+
+    console.log("Flash & Glow Kiosk Initialized");
 }
 
-// --- Batch & Upload Logic ---
+// --- SETUP PHASE ---
 
-function handleBgUpload(e) {
-    const files = Array.from(e.target.files);
-    if (!files.length) return;
+async function selectWatchFolder() {
+    try {
+        if (!window.showDirectoryPicker) {
+            alert("Tu navegador no soporta File System Access API. Usa Chrome o Edge para Windows/Mac.");
+            return;
+        }
 
-    // Reset State
-    state.bgFiles = files;
-    state.currentIndex = 0;
-    state.sessions = new Array(files.length).fill(null);
+        // Ask user for the parent folder
+        const dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
 
-    checkBatchMode();
-    loadImageAtIndex(0);
+        // Ensure subfolders exist (01_RAW and 02_PUBLISHED)
+        state.rawDirHandle = await dirHandle.getDirectoryHandle('01_RAW', { create: true });
+        state.publishedDirHandle = await dirHandle.getDirectoryHandle('02_PUBLISHED', { create: true });
+
+        dom.rawStatus.innerText = `Monitoreando: 01_RAW/`;
+        dom.rawStatus.style.color = 'var(--primary)';
+
+        checkSetupComplete();
+        startPolling(); // Start looking for files immediately
+
+    } catch (err) {
+        console.error("Error setting up folders:", err);
+        dom.rawStatus.innerText = "Acceso denegado o cancelado.";
+        dom.rawStatus.style.color = '#ef4444';
+    }
 }
 
 function handleSvgUpload(e) {
     const files = Array.from(e.target.files);
-    if (!files.length) return;
 
-    state.svgFiles = files;
-
-    const firstFile = files[0];
-    state.svgName = firstFile.name.replace('.svg', '');
-
-    loadSvgForPreview(firstFile);
-    checkBatchMode();
-}
-
-function checkBatchMode() {
-    const hasMultiBg = state.bgFiles.length > 1;
-
-    if (hasMultiBg) {
-        dom.batchControls.style.display = 'flex';
-        dom.singleControls.style.display = 'none';
-    } else {
-        if (state.svgFiles.length > 1) {
-            dom.batchControls.style.display = 'flex';
-            dom.singleControls.style.display = 'none';
-            dom.prevBtn.disabled = true;
-            dom.nextBtn.disabled = true;
-        } else {
-            dom.batchControls.style.display = 'none';
-            dom.singleControls.style.display = 'flex';
-        }
+    const validFiles = files.filter(file => file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg'));
+    if (validFiles.length < files.length) {
+        alert("Algunos archivos no son SVG y fueron omitidos.");
     }
+    if (!validFiles.length) return;
 
-    updateUIState();
+    state.svgFiles = [];
+    dom.replicasContainer.innerHTML = '';
+    state.activePreviewIndex = 0;
+
+    let promises = validFiles.map((file, i) => {
+        return new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = (evt) => {
+                const name = file.name.replace('.svg', '');
+                state.svgFiles.push({
+                    name: name,
+                    content: evt.target.result,
+                    active: true // All active by default
+                });
+                resolve();
+            };
+            reader.readAsText(file);
+        });
+    });
+
+    Promise.all(promises).then(() => {
+        dom.filtersPanel.style.display = 'block';
+        dom.replicasSidebar.style.display = 'flex';
+        renderReplicas();
+        previewActiveSVG();
+        checkSetupComplete();
+    });
 }
 
+function renderReplicas() {
+    dom.replicasContainer.innerHTML = '';
+    state.svgFiles.forEach((file, idx) => {
+        const card = document.createElement('div');
+        card.className = 'replica-card';
+        if (idx === state.activePreviewIndex) card.classList.add('is-main');
+        if (!file.active) card.classList.add('disabled-replica');
 
-function loadSvgForPreview(file) {
-    const reader = new FileReader();
-    reader.onload = (evt) => {
+        const header = document.createElement('div');
+        header.className = 'replica-header';
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = file.active;
+        checkbox.onclick = (e) => {
+            e.stopPropagation();
+            file.active = checkbox.checked;
+            if (!file.active) card.classList.add('disabled-replica');
+            else card.classList.remove('disabled-replica');
+        };
+
+        const title = document.createElement('span');
+        title.innerText = file.name;
+        title.title = file.name;
+
+        header.appendChild(checkbox);
+        header.appendChild(title);
+
+        const viewer = document.createElement('div');
+        viewer.className = 'replica-viewer';
+        viewer.onclick = () => setMainPreview(idx);
+
+        const scaler = document.createElement('div');
+        scaler.className = 'replica-scaler';
+        scaler.id = `replica-scaler-${idx}`;
+
+        const img = document.createElement('img');
+        img.className = 'replica-bg';
+        if (state.currentImage) img.src = state.currentImage.src;
+
+        const warp = document.createElement('div');
+        warp.className = 'replica-warp';
+        warp.id = `replica-warp-${idx}`;
+
+        const svgWrapper = document.createElement('div');
+        svgWrapper.className = 'replica-svg';
+
         const parser = new DOMParser();
-        const doc = parser.parseFromString(evt.target.result, "image/svg+xml");
-        const svgElement = doc.documentElement;
+        const doc = parser.parseFromString(file.content, "image/svg+xml");
+        const svgEl = doc.documentElement;
+        svgEl.setAttribute('width', '100%');
+        svgEl.setAttribute('height', '100%');
+        svgEl.setAttribute('preserveAspectRatio', 'none');
+        svgWrapper.appendChild(svgEl);
 
+        warp.appendChild(svgWrapper);
+        scaler.appendChild(img);
+        scaler.appendChild(warp);
+        viewer.appendChild(scaler);
+
+        card.appendChild(header);
+        card.appendChild(viewer);
+
+        dom.replicasContainer.appendChild(card);
+    });
+
+    updateReplicaTransforms();
+}
+
+function updateReplicaTransforms() {
+    if (!state.currentImage) return;
+
+    const cw = dom.bgImgElement.getBoundingClientRect().width;
+    const ch = dom.bgImgElement.getBoundingClientRect().height;
+    if (cw === 0 || ch === 0) return;
+
+    const viewerWidth = 175; // (400px sidebar - 30px padding - 15px gap) / 2 = 177.5
+    const scale = viewerWidth / cw;
+    const viewerHeight = ch * scale;
+
+    const matrixStr = dom.warpBox.style.transform;
+    const opac = dom.warpBox.style.opacity;
+
+    state.svgFiles.forEach((file, idx) => {
+        const scaler = document.getElementById(`replica-scaler-${idx}`);
+        const warp = document.getElementById(`replica-warp-${idx}`);
+        const viewer = scaler ? scaler.parentElement : null;
+
+        if (scaler && warp && viewer) {
+            viewer.style.height = viewerHeight + 'px';
+
+            scaler.style.width = cw + 'px';
+            scaler.style.height = ch + 'px';
+            scaler.style.transform = `scale(${scale})`;
+
+            warp.style.width = cw + 'px';
+            warp.style.height = ch + 'px';
+            warp.style.transform = matrixStr;
+            warp.style.opacity = opac;
+
+            const img = scaler.querySelector('img');
+            if (img && img.src !== dom.bgImgElement.src) {
+                img.src = dom.bgImgElement.src;
+            }
+        }
+    });
+}
+
+function setMainPreview(idx) {
+    state.activePreviewIndex = idx;
+    previewActiveSVG();
+
+    // Update main highlight
+    const cards = dom.replicasContainer.querySelectorAll('.replica-card');
+    cards.forEach((card, i) => {
+        if (i === idx) card.classList.add('is-main');
+        else card.classList.remove('is-main');
+    });
+}
+
+function previewActiveSVG() {
+    const activeFilter = state.svgFiles[state.activePreviewIndex];
+    dom.svgContainer.innerHTML = '';
+
+    if (activeFilter) {
+        const parser = new DOMParser();
+        const doc = parser.parseFromString(activeFilter.content, "image/svg+xml");
+        const svgElement = doc.documentElement;
         svgElement.setAttribute('width', '100%');
         svgElement.setAttribute('height', '100%');
         svgElement.setAttribute('preserveAspectRatio', 'none');
-
-        dom.svgContainer.innerHTML = '';
         dom.svgContainer.appendChild(svgElement);
-        state.svgContent = evt.target.result;
-
-        updateView();
-    };
-    reader.readAsText(file);
-}
-
-function loadImageAtIndex(index) {
-    if (index < 0 || index >= state.bgFiles.length) return;
-
-    const file = state.bgFiles[index];
-    const reader = new FileReader();
-
-    reader.onload = (evt) => {
-        const img = new Image();
-        img.onload = () => {
-            state.bgImage = img;
-            dom.bgImgElement.src = evt.target.result;
-            dom.magnifier.style.backgroundImage = `url('${evt.target.result}')`;
-
-            dom.canvasContainer.style.display = 'block';
-            dom.emptyState.style.display = 'none';
-
-            restoreOrInitHandlePositions(index, img.width, img.height);
-            updateUIState();
-            updateView();
-        };
-        img.src = evt.target.result;
-    };
-    reader.readAsDataURL(file);
-}
-
-function restoreOrInitHandlePositions(index, w, h) {
-    if (state.sessions[index]) {
-        state.corners = JSON.parse(JSON.stringify(state.sessions[index].corners));
     }
-    else {
-        if (index > 0 && state.sessions[index - 1]) {
-            state.corners = JSON.parse(JSON.stringify(state.sessions[index - 1].corners));
+}
+
+function checkSetupComplete() {
+    if (state.rawDirHandle && state.svgFiles.length > 0) {
+        state.mode = 'CALIBRATE';
+        dom.setupPanel.style.display = 'none';
+        dom.streamControls.style.display = 'flex';
+        checkQueue();
+    }
+}
+
+
+// --- LOGGING ---
+async function appendLog(message) {
+    // return; // Uncomment to disable logging
+    return; // Disabled for production
+    if (!state.publishedDirHandle) return;
+    try {
+        const fileHandle = await state.publishedDirHandle.getFileHandle('debug_log.txt', { create: true });
+        const file = await fileHandle.getFile();
+
+        const now = new Date();
+        const ts = String(now.getHours()).padStart(2, '0') + ':' +
+            String(now.getMinutes()).padStart(2, '0') + ':' +
+            String(now.getSeconds()).padStart(2, '0');
+
+        const logLine = `[${ts}] ${message}\n`;
+
+        const writable = await fileHandle.createWritable({ keepExistingData: true });
+        await writable.seek(file.size);
+        await writable.write(logLine);
+        await writable.close();
+    } catch (e) {
+        console.error("Debug log failed", e);
+    }
+}
+
+// --- POLLING & QUEUE LOGIC ---
+
+async function startPolling() {
+    if (state.pollingInterval) clearInterval(state.pollingInterval);
+
+    // Poll every 2 seconds
+    state.pollingInterval = setInterval(async () => {
+        if (!state.rawDirHandle) return;
+
+        try {
+            let foundNew = false;
+            for await (const entry of state.rawDirHandle.values()) {
+                if (entry.kind === 'file' && entry.name.match(/\.(jpg|jpeg|png)$/i)) {
+                    if (!state.processedFiles.has(entry.name)) {
+                        state.processedFiles.add(entry.name);
+                        state.queue.push(entry.name);
+                        foundNew = true;
+                        appendLog(`POLLER: Found and queued new raw file: ${entry.name}`);
+                    }
+                }
+            }
+            if (foundNew) {
+                updateQueueStatus();
+                // If the app is idle waiting, trigger the next photo
+                if (state.currentPhoto === null) {
+                    processNextInQueue();
+                }
+            }
+        } catch (err) {
+            console.error("Polling error", err);
+        }
+    }, 2000);
+}
+
+function updateQueueStatus() {
+    if (state.queue.length > 0) {
+        dom.queueStatus.innerText = `En fila: ${state.queue.length}`;
+        dom.queueStatus.style.color = '#10b981'; // Green
+    } else {
+        dom.queueStatus.innerText = `Esperando fotos en RAW...`;
+        dom.queueStatus.style.color = 'var(--text-main)';
+    }
+}
+
+function handleManualOverride(e) {
+    const files = Array.from(e.target.files);
+    if (!files.length) return;
+
+    const file = files[0];
+    if (file.type.startsWith('image/')) {
+        // Since the queue is now strings, and this file didn't come from the folder handle,
+        // we'll store the actual File object temporarily in a special variable if we need to force it.
+        // But for consistency with the Kiosk polling model, it's better to tell the user to drop it in the folder.
+
+        // As a workaround, we can push the explicit File object. The string queue can handle a mix
+        // of Strings (from polling) and File objects (from manual override) if we type check.
+        state.queue.unshift(file);
+        appendLog(`MANUAL: User manually overrode queue with: ${file.name}`);
+        updateQueueStatus();
+
+        if (state.currentPhoto) {
+            // Optional: User forced an override while viewing another photo.
+            // We'll process it next time they hit publish.
+            alert("Foto forzada agregada. Aparecerá en el siguiente turno.");
         } else {
-            const padX = w * 0.25;
-            const padY = h * 0.25;
-            state.corners = [
-                { x: padX, y: padY },
-                { x: w - padX, y: padY },
-                { x: w - padX, y: h - padY },
-                { x: padX, y: h - padY }
-            ];
+            processNextInQueue();
         }
     }
 }
 
-function saveCurrentState() {
-    if (state.bgFiles.length === 0) return;
-    state.sessions[state.currentIndex] = {
-        corners: JSON.parse(JSON.stringify(state.corners)),
-        visited: true
-    };
-}
 
-function navigateBatch(delta) {
-    saveCurrentState();
-    const newIndex = state.currentIndex + delta;
-    if (newIndex >= 0 && newIndex < state.bgFiles.length) {
-        state.currentIndex = newIndex;
-        loadImageAtIndex(newIndex);
+// --- THE STREAM LIFECYCLE ---
+
+async function processNextInQueue() {
+    if (state.queue.length === 0) {
+        state.currentPhoto = null;
+        dom.canvasContainer.style.display = 'none';
+        dom.emptyState.style.display = 'flex';
+        dom.emptyState.innerHTML = '<h2>Esperando...<br><span style="font-size:16px; font-weight:normal;">Toma una foto para continuar</span></h2>';
+        hideHandles();
+        return;
+    }
+
+    const nextItem = state.queue.shift(); // Take first item
+
+    // Resolve the actual File object
+    let fileObj;
+    if (typeof nextItem === 'string') {
+        try {
+            const handle = await state.rawDirHandle.getFileHandle(nextItem);
+            fileObj = await handle.getFile();
+        } catch (e) {
+            console.error("File disappeared from RAW folder:", nextItem);
+            appendLog(`ERROR: Queued file vanished before processing: ${nextItem}`);
+            updateQueueStatus();
+            processNextInQueue();
+            return;
+        }
+    } else {
+        fileObj = nextItem; // Manual override File object
+    }
+
+    state.currentPhoto = fileObj;
+    appendLog(`VIEWER: Loaded photo to screen for review: ${fileObj.name}`);
+    updateQueueStatus();
+
+    dom.canvasContainer.style.display = 'block';
+    dom.emptyState.style.display = 'none';
+
+    dom.queueStatus.innerText = `Cargando...`;
+
+    try {
+        const img = await loadImageFile(state.currentPhoto);
+        state.currentImage = img;
+        dom.bgImgElement.src = img.src;
+        dom.magnifier.style.backgroundImage = `url('${img.src}')`;
+
+        if (state.mode === 'CALIBRATE' || !state.referenceCorners) {
+            // Very first photo in the session. Force manual calibration.
+            initCalibrationBox(img.width, img.height);
+            showHandles();
+            dom.queueStatus.innerText = "CALIBRACIÓN INICIAL: Ajusta las esquinas";
+            dom.queueStatus.style.color = '#f59e0b'; // Amber
+            dom.bgImgElement.style.borderColor = 'transparent';
+            dom.bgImgElement.style.boxShadow = 'none';
+        } else {
+            // Normal Stream Mode -> Run OpenCV
+            state.mode = 'STREAM';
+            hideHandles();
+            dom.queueStatus.innerText = `Analizando...`;
+
+            const detectedCorners = runOpenCVAutoDetect(img);
+            if (detectedCorners) {
+                state.corners = detectedCorners;
+                dom.queueStatus.innerText = `Frame Detectado con Éxito`;
+                dom.queueStatus.style.color = '#10b981';
+                dom.bgImgElement.style.borderColor = '#10b981';
+                dom.bgImgElement.style.boxShadow = '0 0 20px rgba(16,185,129,0.5)';
+            } else {
+                // Fallback to previous
+                state.corners = JSON.parse(JSON.stringify(state.referenceCorners));
+                dom.queueStatus.innerText = `Auto-Detección falló. Usando anterior.`;
+                dom.queueStatus.style.color = '#ef4444';
+                dom.bgImgElement.style.borderColor = '#ef4444';
+                dom.bgImgElement.style.boxShadow = '0 0 20px rgba(239,68,68,0.5)';
+            }
+        }
+
+        updateView();
+
+    } catch (err) {
+        console.error("Failed to load queued image", err);
+        processNextInQueue(); // Skip to next
     }
 }
 
-function updateUIState() {
-    if (state.bgFiles.length === 0) return;
+// --- OPENCV AUTOPILOT ---
 
-    const total = state.bgFiles.length;
-    const current = state.currentIndex + 1;
-    dom.batchCounter.innerText = `Fotografía ${current} de ${total}`; // [LOC] Spanish
+function runOpenCVAutoDetect(img) {
+    if (typeof cv === 'undefined') {
+        console.warn("OpenCV not loaded yet");
+        return null;
+    }
 
-    if (total > 1) {
-        dom.prevBtn.disabled = (state.currentIndex === 0);
-        dom.nextBtn.disabled = (state.currentIndex === total - 1);
+    // Scale image down for massive speed boost
+    const scale = 800 / Math.max(img.width, img.height);
+    const sw = Math.round(img.width * scale);
+    const sh = Math.round(img.height * scale);
+
+    dom.cvCanvas.width = sw;
+    dom.cvCanvas.height = sh;
+    const ctx = dom.cvCanvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, sw, sh);
+
+    let srcMatrix = cv.imread(dom.cvCanvas);
+    let gray = new cv.Mat();
+    let blur = new cv.Mat();
+    let edges = new cv.Mat();
+    let contours = new cv.MatVector();
+    let hierarchy = new cv.Mat();
+
+    let bestQuad = null;
+
+    try {
+        // 1. Grayscale
+        cv.cvtColor(srcMatrix, gray, cv.COLOR_RGBA2GRAY, 0);
+        // 2. Blur to remove noise
+        cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0, 0, cv.BORDER_DEFAULT);
+        // 3. Canny Edge Detection (looking for high contrast white frame vs dark background)
+        cv.Canny(blur, edges, 50, 150, 3, false);
+        // 4. Find all contours
+        cv.findContours(edges, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+        // We need a baseline area from the reference sample to know what size booth to look for
+        let refArea = 0;
+        let refCenter = { x: 0, y: 0 };
+
+        if (state.referenceCorners) {
+            // Rough area calculation of the reference quad
+            const refW = Math.abs(state.referenceCorners[1].x - state.referenceCorners[0].x);
+            const refH = Math.abs(state.referenceCorners[3].y - state.referenceCorners[0].y);
+            refArea = (refW * scale) * (refH * scale); // Scaled
+
+            refCenter.x = (state.referenceCorners[0].x + state.referenceCorners[2].x) / 2 * scale;
+            refCenter.y = (state.referenceCorners[0].y + state.referenceCorners[2].y) / 2 * scale;
+        }
+
+        let minArea = refArea > 0 ? refArea * 0.4 : (sw * sh) * 0.1; // 40% of ref, or 10% of total image
+        let maxArea = refArea > 0 ? refArea * 1.6 : (sw * sh) * 0.9;
+
+        let maxFoundArea = 0;
+
+        for (let i = 0; i < contours.size(); ++i) {
+            let contour = contours.get(i);
+            let area = cv.contourArea(contour);
+
+            if (area > minArea && area < maxArea) {
+                let perimeter = cv.arcLength(contour, true);
+                let approx = new cv.Mat();
+                // Approximate polygon
+                cv.approxPolyDP(contour, approx, 0.04 * perimeter, true);
+
+                // If it's a quad and it's convex
+                if (approx.rows === 4 && cv.isContourConvex(approx)) {
+
+                    // Filter by distance to last known center if we have a reference
+                    let M = cv.moments(contour);
+                    let cx = M.m10 / M.m00;
+                    let cy = M.m01 / M.m00;
+
+                    let useThis = true;
+                    if (refCenter.x > 0 && refCenter.y > 0) {
+                        let dist = Math.sqrt(Math.pow(cx - refCenter.x, 2) + Math.pow(cy - refCenter.y, 2));
+                        // If it jumped wildly (more than 40% of screen width), ignore it
+                        if (dist > sw * 0.4) {
+                            useThis = false;
+                        }
+                    }
+
+                    if (useThis && area > maxFoundArea) {
+                        maxFoundArea = area;
+                        bestQuad = approx.clone();
+                    }
+                }
+                approx.delete();
+            }
+        }
+    } catch (e) {
+        console.error("OpenCV Error", e);
+    }
+
+    let resultCorners = null;
+
+    if (bestQuad !== null) {
+        // Format the OpenCV mat back to our array format, and scale it BACK UP to original resolution
+        let points = [];
+        for (let i = 0; i < 4; i++) {
+            points.push({
+                x: bestQuad.data32S[i * 2] / scale,
+                y: bestQuad.data32S[i * 2 + 1] / scale
+            });
+        }
+        // Very important: Sort them TL, TR, BR, BL so our math library doesn't twist the SVG
+        resultCorners = sortCornersClockwise(points);
+        bestQuad.delete();
+    }
+
+    // Cleanup
+    srcMatrix.delete(); gray.delete(); blur.delete(); edges.delete(); contours.delete(); hierarchy.delete();
+
+    return resultCorners;
+}
+
+function sortCornersClockwise(points) {
+    // 1. Find center
+    const center = points.reduce((acc, p) => ({ x: acc.x + p.x, y: acc.y + p.y }), { x: 0, y: 0 });
+    center.x /= 4;
+    center.y /= 4;
+
+    // 2. Sort by angle from center
+    const sorted = [...points].sort((a, b) => {
+        const angleA = Math.atan2(a.y - center.y, a.x - center.x);
+        const angleB = Math.atan2(b.y - center.y, b.x - center.y);
+        return angleA - angleB;
+    });
+
+    // Angle sorting gives us:
+    // math.atan2: TR (-pi/4), TL (-3pi/4), BL (3pi/4), BR (pi/4) roughly depending on aspect.
+    // So let's just do a simpler box sort: left vs right, top vs bottom
+
+    points.sort((a, b) => a.x - b.x);
+    const lefts = [points[0], points[1]].sort((a, b) => a.y - b.y); // TL, BL
+    const rights = [points[2], points[3]].sort((a, b) => a.y - b.y); // TR, BR
+
+    return [
+        lefts[0],  // TL
+        rights[0], // TR
+        rights[1], // BR
+        lefts[1]   // BL
+    ];
+}
+
+
+// --- BUTTON ACTIONS ---
+
+function startRecalibrate() {
+    state.mode = 'RECALIBRATE';
+    showHandles();
+    dom.queueStatus.innerText = "MODO RECALIBRACIÓN. Ajusta y Publica.";
+    dom.queueStatus.style.color = '#f59e0b';
+    dom.bgImgElement.style.borderColor = '#f59e0b';
+    dom.bgImgElement.style.boxShadow = '0 0 20px rgba(245,158,11,0.5)';
+}
+
+async function handlePublish() {
+    if (!state.currentPhoto || !state.currentImage) return;
+
+    dom.btnPublish.disabled = true;
+    dom.btnPublish.innerHTML = `Generando...`;
+
+    // 1. UPDATE REFERENCE: Whatever the corners are *right now* becomes the new law
+    state.referenceCorners = JSON.parse(JSON.stringify(state.corners));
+    hideHandles(); // Hide if they were open from recalibrate
+    state.mode = 'STREAM';
+
+    try {
+        const activeFilters = state.svgFiles.filter(f => f.active);
+        if (activeFilters.length === 0) {
+            alert("No hay filtros activos seleccionados.");
+            dom.btnPublish.disabled = false;
+            dom.btnPublish.innerText = "Aprobar y Publicar";
+            return;
+        }
+
+        // Get Timestamp logic like "153045"
+        const now = new Date();
+        const ts = String(now.getHours()).padStart(2, '0') +
+            String(now.getMinutes()).padStart(2, '0') +
+            String(now.getSeconds()).padStart(2, '0');
+
+        // Verify output folder access
+        if (!state.publishedDirHandle) {
+            throw new Error("No hay acceso a la carpeta 02_PUBLISHED");
+        }
+
+        // Loop through all ACTIVE filters
+        for (let filter of activeFilters) {
+            const canvas = await renderCanvasForExport(state.currentImage, state.corners, filter.content);
+            const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+
+            // File Naming: [Timestamp]_[FilterName].png
+            // This ensures the OS sorts them chronologically by source image, keeping the group together
+            const finalName = `${ts}_${filter.name}.png`;
+
+            // Save directly using File Handle API
+            const fileHandle = await state.publishedDirHandle.getFileHandle(finalName, { create: true });
+            const writable = await fileHandle.createWritable();
+            await writable.write(blob);
+            await writable.close();
+            console.log("Published: ", finalName);
+            appendLog(`PUBLISH: Generated and saved [${finalName}] for raw image [${state.currentPhoto.name}]`);
+        }
+
+        // Mark the raw photo as processed in our fast lookup set
+        state.processedFiles.add(state.currentPhoto.name);
+
+        // Loop complete, move to next
+        dom.btnPublish.disabled = false;
+        dom.btnPublish.innerHTML = `
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" style="margin-right: 8px;">
+                <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            Aprobar y Publicar
+        `;
+
+        processNextInQueue();
+
+    } catch (err) {
+        console.error(err);
+        alert("Error al publicar: " + err.message);
+        dom.btnPublish.disabled = false;
+        dom.btnPublish.innerText = "Intentar Nuevamente";
     }
 }
 
-// --- Interaction ---
+
+// --- VIEW & INTERACTION UTILS ---
+
+function initCalibrationBox(w, h) {
+    const padX = w * 0.25;
+    const padY = h * 0.25;
+    state.corners = [
+        { x: padX, y: padY },
+        { x: w - padX, y: padY },
+        { x: w - padX, y: h - padY },
+        { x: padX, y: h - padY }
+    ];
+}
+
+function showHandles() {
+    dom.handles.forEach(h => h.style.display = 'block');
+    dom.guideLines.svg.style.display = 'block';
+}
+
+function hideHandles() {
+    dom.handles.forEach(h => h.style.display = 'none');
+    dom.guideLines.svg.style.display = 'none';
+}
+
 function startDrag(e) {
     const id = e.target.id;
     if (handleMap[id] !== undefined) {
@@ -249,20 +767,18 @@ function startDrag(e) {
 
 function drag(e) {
     if (state.dragIndex === -1) return;
-    if (!state.bgImage) return;
+    if (!state.currentImage) return;
 
     const rect = dom.bgImgElement.getBoundingClientRect();
-    const scaleX = state.bgImage.width / rect.width;
-    const scaleY = state.bgImage.height / rect.height;
+    const scaleX = state.currentImage.width / rect.width;
+    const scaleY = state.currentImage.height / rect.height;
 
-    const relX = e.clientX - rect.left;
-    const relY = e.clientY - rect.top;
+    // Strict boundary restriction relative to the image bounding rect on the screen
+    const relX = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+    const relY = Math.max(0, Math.min(rect.height, e.clientY - rect.top));
 
     let natX = relX * scaleX;
     let natY = relY * scaleY;
-
-    natX = Math.max(0, Math.min(state.bgImage.width, natX));
-    natY = Math.max(0, Math.min(state.bgImage.height, natY));
 
     state.corners[state.dragIndex] = { x: natX, y: natY };
 
@@ -288,8 +804,8 @@ function updateMagnifier(e, natX, natY) {
     dom.magnifier.style.left = left + 'px';
 
     const zoom = 4;
-    const bgW = state.bgImage.width * zoom;
-    const bgH = state.bgImage.height * zoom;
+    const bgW = state.currentImage.width * zoom;
+    const bgH = state.currentImage.height * zoom;
 
     dom.magnifier.style.backgroundSize = `${bgW}px ${bgH}px`;
 
@@ -300,13 +816,12 @@ function updateMagnifier(e, natX, natY) {
     }
 }
 
-// --- View ---
 function updateView() {
-    if (!state.bgImage) return;
+    if (!state.currentImage) return;
 
     const rect = dom.bgImgElement.getBoundingClientRect();
-    const scaleX = rect.width / state.bgImage.width;
-    const scaleY = rect.height / state.bgImage.height;
+    const scaleX = rect.width / state.currentImage.width;
+    const scaleY = rect.height / state.currentImage.height;
 
     state.corners.forEach((corner, idx) => {
         const handleEl = dom.handles[idx];
@@ -337,7 +852,7 @@ function setLine(lineEl, p1, p2, sx, sy) {
 }
 
 function applyWarpTransform() {
-    if (!state.bgImage) return;
+    if (!state.currentImage) return;
 
     const rect = dom.bgImgElement.getBoundingClientRect();
     const W = rect.width;
@@ -345,8 +860,8 @@ function applyWarpTransform() {
 
     const src = [0, 0, W, 0, W, H, 0, H];
 
-    const scaleX = W / state.bgImage.width;
-    const scaleY = H / state.bgImage.height;
+    const scaleX = W / state.currentImage.width;
+    const scaleY = H / state.currentImage.height;
 
     const dst = [];
     state.corners.forEach(c => {
@@ -368,7 +883,15 @@ function applyWarpTransform() {
     dom.warpBox.style.transformOrigin = '0 0';
     dom.warpBox.style.width = W + 'px';
     dom.warpBox.style.height = H + 'px';
+
+    // Also scale and update the replicas in the sidebar
+    if (typeof updateReplicaTransforms === 'function') {
+        updateReplicaTransforms();
+    }
 }
+
+
+// --- HOMOGRAPHY & RENDER ---
 
 function computeHomography(src, dst) {
     let a = [], b = [];
@@ -417,98 +940,6 @@ function solveLinearSystem(A, B) {
     return x;
 }
 
-// --- Export Logic ---
-
-function handleSingleExport() {
-    renderCanvasForExport(state.bgImage, state.corners, state.svgContent)
-        .then(canvas => {
-            const link = document.createElement('a');
-            link.download = `${state.svgName}_result.png`;
-            link.href = canvas.toDataURL('image/png');
-            link.click();
-        });
-}
-
-// Combinatorial Batch Export
-async function handleBatchExport() {
-    saveCurrentState();
-
-    if (!state.bgFiles.length) return;
-    const hasManySvgs = state.svgFiles.length > 0;
-    const svgsToProcess = hasManySvgs ? state.svgFiles : [{ name: state.svgName, content: state.svgContent }];
-
-    if (!window.JSZip) return;
-
-    const zip = new JSZip();
-    const folder = zip.folder("warped_images");
-
-    dom.batchFinishBtn.innerText = "Procesando..."; // [LOC] Spanish
-    dom.batchFinishBtn.disabled = true;
-
-    try {
-        // Double Loop: backgrounds * svgs
-        for (let i = 0; i < state.bgFiles.length; i++) {
-            const bgFile = state.bgFiles[i];
-            const img = await loadImageFile(bgFile);
-
-            let corners = null;
-            if (state.sessions[i]) {
-                corners = state.sessions[i].corners;
-            } else {
-                for (let k = i - 1; k >= 0; k--) {
-                    if (state.sessions[k]) {
-                        corners = state.sessions[k].corners;
-                        break;
-                    }
-                }
-                if (!corners) {
-                    corners = [
-                        { x: img.width * 0.25, y: img.height * 0.25 },
-                        { x: img.width * 0.75, y: img.height * 0.25 },
-                        { x: img.width * 0.75, y: img.height * 0.75 },
-                        { x: img.width * 0.25, y: img.height * 0.75 }
-                    ];
-                }
-                state.sessions[i] = { corners: corners, visited: false };
-            }
-
-            // Inner Loop: SVGs
-            for (let j = 0; j < svgsToProcess.length; j++) {
-                let svgString, svgName;
-
-                if (hasManySvgs) {
-                    const sFile = svgsToProcess[j];
-                    svgName = sFile.name.replace('.svg', '');
-                    svgString = await loadTextFile(sFile);
-                } else {
-                    svgName = svgsToProcess[j].name;
-                    svgString = svgsToProcess[j].content;
-                }
-
-                const canvas = await renderCanvasForExport(img, corners, svgString);
-                const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
-
-                const fileName = `${svgName}_${i + 1}.png`;
-                folder.file(fileName, blob);
-            }
-        }
-
-        const content = await zip.generateAsync({ type: "blob" });
-        const link = document.createElement('a');
-        link.href = URL.createObjectURL(content);
-        link.download = "batch_overlays.zip";
-        link.click();
-
-    } catch (err) {
-        console.error(err);
-        alert("Error durante el procesamiento"); // [LOC] Spanish
-    } finally {
-        dom.batchFinishBtn.innerText = "Terminar y descargar"; // [LOC] Spanish
-        dom.batchFinishBtn.disabled = false;
-    }
-}
-
-// Helpers
 function loadImageFile(file) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
@@ -521,16 +952,6 @@ function loadImageFile(file) {
         reader.readAsDataURL(file);
     });
 }
-
-function loadTextFile(file) {
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = (e) => resolve(e.target.result);
-        reader.onerror = reject;
-        reader.readAsText(file);
-    });
-}
-
 
 function renderCanvasForExport(bgImage, cornerCoords, svgString) {
     return new Promise((resolve) => {
@@ -576,6 +997,7 @@ function renderCanvasForExport(bgImage, cornerCoords, svgString) {
 function warpImageWebGL(gl, textureImage, corners, outW, outH) {
     if (!gl) return;
 
+    // WebGL setup details preserved perfectly from previous implementation
     const vsSource = `
         attribute vec2 a_position;
         attribute vec2 a_texCoord;
